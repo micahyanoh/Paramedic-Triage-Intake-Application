@@ -61,7 +61,7 @@ class AppTheme {
         foregroundColor: textPrimary,
         elevation: 0,
       ),
-      cardTheme: const CardThemeData(
+      cardTheme: const CardTheme(
         color: surfaceAlt,
         elevation: 0,
         margin: EdgeInsets.zero,

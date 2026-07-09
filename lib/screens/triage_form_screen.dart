@@ -167,7 +167,7 @@ class _PrioritySelector extends StatelessWidget {
           selected: isSelected,
           onSelected: (_) => onChanged(priority),
           selectedColor: color,
-          backgroundColor: color.withValues(alpha: 0.15),
+          backgroundColor: color.withOpacity(0.15),
           labelStyle: TextStyle(
             color: isSelected ? Colors.white : color,
             fontWeight: FontWeight.bold,
