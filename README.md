@@ -20,6 +20,7 @@ with no user action required.
 9. [Setup instructions](#9-setup-instructions)
 10. [Demonstrating the offline flow](#10-demonstrating-the-offline-flow)
 11. [Known limitations & next steps](#11-known-limitations--next-steps)
+12. [Production hardening roadmap (documented, not implemented)](#12-production-hardening-roadmap-documented-not-implemented)
 
 ---
 
@@ -355,3 +356,112 @@ flutter test
 - State management is intentionally lightweight (Provider, section 5.1);
   a multi-screen version of this app (dispatch queue, patient history,
   handoff workflow) would likely justify migrating to Riverpod or BLoC.
+
+## 12. Production hardening roadmap (documented, not implemented)
+
+This assessment intentionally scopes to the offline-sync mechanics the
+brief asks for. The items below are things a real deployment handling
+patient data would need, thought through deliberately, but left
+undocumented-only rather than implemented, to keep the delivered code
+focused and reviewable. Each one below is a design intent, not a promise
+of code in this repo.
+
+### Security
+
+- **Encryption at rest.** The local SQLite database currently stores
+  patient name and condition description in plaintext. A production build
+  would use `sqlcipher` (encrypted SQLite) or platform-level encrypted
+  storage (Keychain-backed on iOS, Keystore-backed on Android via
+  `flutter_secure_storage` for a database key), so a lost or seized device
+  doesn't expose raw patient data.
+- **Transport security.** TLS/HTTPS with certificate pinning on the real
+  API client, so the sync engine can't be pointed at a spoofed endpoint on
+  a compromised network.
+- **Authentication & authorization.** Each paramedic/device would need an
+  authenticated session (e.g. short-lived JWT refreshed on connectivity,
+  cached for offline use) so the server can attribute and authorize each
+  submitted record, and so a lost device's queued data can't be replayed
+  by someone else.
+- **Data minimization / retention.** A policy for purging synced records
+  from local storage after a confirmed-synced window, rather than
+  retaining full patient text on-device indefinitely.
+
+### Screenshot / screen-capture protection
+
+- Patient name and condition description are sensitive. A production
+  build would enable platform screenshot/screen-recording blocking on the
+  triage screen (`FLAG_SECURE` on Android, matching iOS screen-recording
+  detection with an app-level blur-on-background), so PHI can't be
+  captured via screenshot, screen recording, or leaked into the OS's
+  recent-apps app-switcher thumbnail.
+
+### Device binding
+
+- Each installation would be issued a stable device identity
+  (e.g. a securely-stored device UUID, distinct from the OS's advertising
+  ID) established at first launch and sent alongside every sync request.
+  This lets the backend attribute records to a specific device/paramedic
+  pairing, detect anomalies (the same queued record suddenly syncing from
+  two different device IDs), and support a remote-wipe or device
+  deauthorization flow if a device is lost in the field.
+
+### Logging & observability
+
+- **Structured, non-PHI logging.** Sync attempts, failures, and retries
+  should be logged with record IDs and outcome codes, but never with
+  patient name or condition text in the log stream itself — logs need to
+  be safe to ship to a third-party crash/log aggregator.
+- **Crash reporting** (e.g. Sentry/Firebase Crashlytics) wired into the
+  sync engine specifically, since a silent crash inside a background sync
+  loop is the single most dangerous failure mode for this app — it would
+  look identical to "everything is fine" from the paramedic's point of
+  view.
+- **A local audit trail**: an append-only log of state transitions per
+  record (`created → queued → syncing → synced`, with timestamps and
+  attempt counts) to support after-the-fact incident review ("did this
+  patient's data actually reach the hospital, and when").
+
+### Backend / queueing services
+
+- Replacing `MockTriageApiService` with a real client behind the same
+  `TriageApi` interface (see section 11), talking to a backend that itself
+  fronts a durable message queue (e.g. SQS/RabbitMQ/Kafka) rather than
+  writing directly to a database on request — so a burst of records
+  syncing simultaneously from many devices after a regional outage doesn't
+  overwhelm the write path.
+- **Server-side idempotency enforcement** matching the client-generated
+  UUID strategy (section 5.4): `INSERT ... ON CONFLICT (id) DO NOTHING` or
+  equivalent, so the server-side contract formally guarantees what the
+  client already assumes.
+
+### Scalability
+
+- **Batched uploads** instead of one HTTP request per record, once queue
+  depths are expected to regularly exceed a handful of records (e.g. after
+  an extended outage or a mass-casualty event) — trading request count for
+  slightly higher per-request complexity.
+- **Paginated queue draining** (`LIMIT`/`OFFSET` or keyset pagination on
+  `getUnsyncedRecords()`) so a queue of thousands of records doesn't get
+  pulled into memory as a single list.
+- **Backpressure awareness** — if the server responds with a rate-limit or
+  capacity signal, the sync engine should back off the whole batch, not
+  just the individual failed record.
+
+### Error handling
+
+- **Exponential backoff with jitter**, replacing the current linear
+  backoff (section 5.6), to avoid synchronized retry storms across many
+  devices reconnecting at once (e.g. after a shared cell tower comes back
+  online).
+- **A dead-letter state** for a record that has failed beyond a maximum
+  attempt count, surfaced to the UI as "needs manual attention" rather
+  than retried forever silently.
+- **A typed error taxonomy** distinguishing retryable failures (timeout,
+  5xx, no connectivity) from non-retryable ones (validation rejected by
+  the server, 4xx), so a record that the server will never accept doesn't
+  sit in an infinite retry loop indistinguishable from a record that will
+  succeed on the next attempt.
+- **Conflict handling** for the rare case where a record is edited or
+  needs to be superseded (e.g. a paramedic updates a priority level after
+  initial submission but before it has synced) — currently out of scope
+  since the form only supports create, not edit.
