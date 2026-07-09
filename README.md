@@ -7,7 +7,249 @@ local storage the instant "Submit" is pressed, and a background sync engine
 delivers it to the server automatically the moment connectivity returns —
 with no user action required.
 
-## 1. Architecture overview
+## Table of contents
+
+1. [Problem & constraints](#1-problem--constraints)
+2. [High-level architecture](#2-high-level-architecture)
+3. [Data flow: submitting a record](#3-data-flow-submitting-a-record)
+4. [Data flow: automatic sync on reconnect](#4-data-flow-automatic-sync-on-reconnect)
+5. [Design decisions and alternatives considered](#5-design-decisions-and-alternatives-considered)
+6. [Project structure](#6-project-structure)
+7. [UI/UX notes](#7-uiux-notes)
+8. [Testing strategy](#8-testing-strategy)
+9. [Setup instructions](#9-setup-instructions)
+10. [Demonstrating the offline flow](#10-demonstrating-the-offline-flow)
+11. [Known limitations & next steps](#11-known-limitations--next-steps)
+
+---
+
+## 1. Problem & constraints
+
+Field paramedics need to log triage data in seconds, under stress, in
+places where a cell signal may not exist at all. That gives the app two
+non-negotiable constraints that shaped every decision below:
+
+- **A submission must never fail from the user's point of view**, regardless
+  of connectivity. There is no acceptable "please try again" state.
+- **No data may ever be silently lost**, even across app kills, device
+  reboots, or a connection that drops mid-sync.
+
+Everything else — which state management library, which local database,
+which framework — is a means to satisfying those two constraints, not an
+end in itself. Section 5 walks through each option that was on the table
+and why the one in this repo is the more viable choice *for this problem*.
+
+## 2. High-level architecture
+
+```mermaid
+graph TD
+    subgraph UI["UI layer - lib/screens"]
+        A[TriageFormScreen]
+    end
+    subgraph State["State layer - lib/providers"]
+        B[TriageProvider]
+    end
+    subgraph Services["Service layer - lib/services"]
+        C[DatabaseService]
+        D[SyncService]
+        E[ConnectivityService]
+        F["TriageApi (MockTriageApiService)"]
+    end
+    subgraph Device["Device"]
+        G[(SQLite)]
+    end
+    subgraph Server["Server"]
+        H[("POST /api/v1/triage")]
+    end
+
+    A -->|reads state, calls methods on| B
+    B -->|persist and queue| C
+    B -->|orchestrate sync| D
+    D -->|read and write records| C
+    D -->|check connectivity| E
+    D -->|upload| F
+    C --> G
+    F --> H
+```
+
+Three strict layers, one-directional dependencies only:
+
+| Layer | Owns | Allowed to depend on |
+|---|---|---|
+| `screens/` | Widgets, form input state, validation *feedback* | `providers/` only |
+| `providers/` | App state, orchestration, validation *rules* | `services/` only |
+| `services/` | Persistence, connectivity, network transport | Nothing above them |
+
+No widget imports `sqflite`, `connectivity_plus`, or the API client, and no
+service imports anything from `screens/` or `providers/`. That is what
+"UI views entirely decoupled from data persistence and sync logic" means in
+practice - it's enforced by the import graph, not just a convention.
+
+## 3. Data flow: submitting a record
+
+```mermaid
+sequenceDiagram
+    participant P as Paramedic
+    participant UI as TriageFormScreen
+    participant TP as TriageProvider
+    participant SS as SyncService
+    participant DB as DatabaseService (SQLite)
+    participant API as TriageApi
+
+    P->>UI: Fill form, tap Submit
+    UI->>TP: submitTriageForm(...)
+    TP->>TP: validate()
+    alt validation fails
+        TP-->>UI: formError
+        UI-->>P: inline field error
+    else validation passes
+        TP->>SS: queueNewRecord(record)
+        SS->>DB: insertRecord(record)
+        DB-->>SS: written (sync_state = pendingSync)
+        SS-->>TP: returns immediately
+        TP-->>UI: success = true
+        UI-->>P: Saved. Will sync automatically.
+        Note over SS: fire-and-forget, does not block the UI
+        SS->>SS: syncPendingRecords()
+        SS->>API: (if online) submitTriage(record)
+        alt success
+            API-->>SS: 200 OK
+            SS->>DB: updateSyncState(synced)
+        else failure or offline
+            SS->>DB: updateSyncState(pendingSync/failed)
+        end
+    end
+```
+
+The key property this diagram is meant to make obvious: **the paramedic's
+confirmation happens before any network call resolves.** Local persistence
+is the thing that determines success, not the HTTP response.
+
+## 4. Data flow: automatic sync on reconnect
+
+```mermaid
+sequenceDiagram
+    participant Net as Device OS
+    participant CS as ConnectivityService
+    participant SS as SyncService
+    participant DB as DatabaseService
+    participant API as TriageApi
+
+    Net-->>CS: connectivity restored
+    CS-->>SS: onConnectivityChanged(true)
+    SS->>DB: getUnsyncedRecords()
+    DB-->>SS: [record1, record2, ...] oldest first
+    loop for each unsynced record
+        SS->>CS: isOnline()
+        alt still online
+            SS->>API: submitTriage(record)
+            alt success
+                API-->>SS: 200 OK
+                SS->>DB: updateSyncState(synced)
+            else failure
+                API-->>SS: error
+                SS->>DB: updateSyncState(failed, attempts+1)
+                SS->>SS: short backoff delay
+            end
+        else connectivity dropped mid-batch
+            SS-->>SS: break loop - remaining records stay queued
+        end
+    end
+    SS-->>SS: emit pendingCountStream + statusStream
+```
+
+Two details worth calling out because they're the most interview-relevant
+part of this diagram:
+
+- **The loop can be interrupted mid-batch** without losing anything -
+  connectivity is re-checked before every single record, not just once at
+  the top of the batch. If the connection drops on record 3 of 10, records
+  4-10 simply stay `pendingSync` for the next trigger.
+- **A failed record is never retried in a tight loop.** It's marked
+  `failed` with an incremented attempt count and a short delay, then the
+  loop moves on to the next record - one flaky record can't stall the
+  whole batch.
+
+## 5. Design decisions and alternatives considered
+
+### 5.1 State management
+
+| Option | Pros | Cons | Verdict |
+|---|---|---|---|
+| **Provider (chosen)** | Minimal boilerplate; official Flutter-team-endorsed; `ChangeNotifier` maps directly onto "notify the UI when the sync queue count changes"; easy for a reviewer to trace in a small codebase | Less architectural scaffolding at large scale than Riverpod; no compile-time provider-graph safety | Matches the actual size of this app. Because the service layer has zero dependency on Provider, swapping to Riverpod or BLoC later is a change confined to `lib/providers/` - nothing else moves. |
+| Riverpod | Compile-time-safe dependency graph; testable without `BuildContext`; better suited to larger apps with many cross-cutting providers | Codegen setup and extra conceptual overhead not justified for a single-screen assessment | Not chosen for this scope - noted as the natural next step if the app grew (multiple screens, shared cross-cutting state). |
+| BLoC | Strong enforced separation via explicit events/states; scales well for complex multi-step flows and is a common enterprise standard | Heavy ceremony (event classes, state classes, mappers) for state that is fundamentally "a list of records plus a pending count" | The ceremony doesn't pay for itself at this scope; would reconsider for a multi-screen dispatch/triage/handoff workflow. |
+| Redux / Context API (React Native) | Familiar to teams coming from web/React; predictable single store | Not applicable - Flutter was the chosen framework (see 5.7) | N/A here, but would be the direct RN-track equivalent of this decision. |
+
+### 5.2 Local persistence
+
+| Option | Pros | Cons | Verdict |
+|---|---|---|---|
+| **SQLite / `sqflite` (chosen)** | Native relational queries - `SELECT * FROM triage_records WHERE sync_state != 'synced' ORDER BY created_at ASC` *is* the sync queue, expressed directly in the query; mature, battle-tested on both iOS and Android; the schema is self-documenting | Marginally more setup than a pure key-value store; async API requires care around concurrent writes | The data here is inherently query-shaped ("give me everything unsynced, oldest first"), not a flat key-value bag. SQLite expresses that natively instead of requiring in-memory filtering. |
+| Hive | Very fast pure-Dart key-value store, no native bridge overhead | No native query language - "get all unsynced records, oldest first" would mean loading the entire box into memory and filtering/sorting by hand in Dart, which stops scaling as a real field deployment's queue grows across a shift | Not chosen - wrong shape for a queryable outbound queue. |
+| WatermelonDB | Reactive, built for exactly this kind of sync-queue use case | React Native only - not usable from Flutter at all | N/A for this framework choice; would have been a strong contender on the RN track. |
+| MMKV | Extremely fast for flat settings/cache-style data | Wrong shape again - built for simple preferences, not structured, queryable records with a lifecycle (`pending -> syncing -> synced/failed`) | Not chosen. |
+
+### 5.3 Connectivity detection: event stream vs. polling
+
+`connectivity_plus`'s `onConnectivityChanged` stream is used instead of a
+polling timer. An event-driven approach reacts the instant the OS reports a
+change, costs no battery on a device that's already offline for hours in
+the field, and needs no tuning of a poll interval (too frequent wastes
+battery, too infrequent adds sync lag). `onAppResumed()` is the deliberate
+backstop for the one gap this leaves: a connectivity event that fired while
+the app was backgrounded and wasn't delivered.
+
+### 5.4 Record identity: client-generated UUID vs. waiting for a server ID
+
+Each `TriageRecord` gets a UUID v4 generated **on the device**, at creation
+time, rather than waiting for the server to assign one. This was chosen
+because a server-assigned ID is fundamentally incompatible with true
+offline creation - the record needs a permanent, referenceable identity the
+moment it's saved, not after a round trip that might not happen for hours.
+It also buys idempotency for free: a retried upload for a record whose
+success response was lost in transit is recognized by ID and treated as a
+no-op instead of creating a duplicate patient entry.
+
+### 5.5 Sync trigger model: event-driven vs. periodic polling
+
+Rejected a "poll the server every N seconds" model in favor of reacting to
+three specific triggers: a connectivity-restored event, an immediate
+opportunistic attempt right after a record is saved, and an app-resume
+hook. This gives near-instant sync with none of a polling loop's constant
+battery/network cost while the device sits idle and offline. A low-frequency
+backstop timer (e.g. every couple of minutes, purely as a safety net for
+missed events) is a reasonable production hardening step, noted in section 11.
+
+### 5.6 Retry strategy: linear backoff vs. exponential backoff with jitter
+
+The current implementation uses a small linear backoff (capped at 5
+attempts' worth of spacing) between retries within a batch - enough to stop
+one flaky record from stalling the whole queue, and simple enough to keep
+the assessment's core logic easy to follow and test deterministically.
+Production-grade exponential backoff with jitter (and a dead-letter state
+for records that fail indefinitely) is the natural next iteration and is
+called out explicitly in section 11 rather than left unstated.
+
+### 5.7 Framework: Flutter vs. React Native
+
+Both were permitted by the brief. Flutter was chosen because:
+
+- A single Dart codebase compiles to native ARM on both platforms - no JS
+  bridge, no Metro bundler, no native-module linking to debug under time
+  pressure.
+- `sqflite` and `connectivity_plus` are mature, first-class, widely-used
+  packages for exactly this offline-first use case.
+- One language end-to-end (models, services, UI, tests) reduces the number
+  of moving parts and integration failure points in a time-boxed
+  assessment.
+
+This is a defensible-but-not-exclusive choice - React Native with
+WatermelonDB and Redux would have satisfied the same requirements just as
+validly. The trade-off was ecosystem maturity and reduced integration risk
+for this specific scope, not a claim that Flutter is categorically better.
+
+## 6. Project structure
 
 ```
 lib/
@@ -20,114 +262,61 @@ lib/
 │   ├── connectivity_service.dart   # network restoration monitoring
 │   └── sync_service.dart           # the offline-resilience engine
 ├── providers/
-│   └── triage_provider.dart        # ChangeNotifier — the only thing the UI talks to
+│   └── triage_provider.dart        # ChangeNotifier - the only thing the UI talks to
 ├── theme/
 │   └── app_theme.dart              # hazard colour tokens, dark field-ready theme
 └── screens/
     └── triage_form_screen.dart     # the single intake screen
+
+test/
+├── mock_api_service_test.dart
+├── database_service_test.dart
+├── sync_service_test.dart
+└── triage_provider_test.dart
 ```
 
-The guiding principle is **strict separation of concerns**, in three layers:
-
-| Layer | Owns | Knows about |
-|---|---|---|
-| `screens/` | Widgets, form state, validation *feedback* | `TriageProvider` only |
-| `providers/` | App state, orchestration, validation *rules* | `DatabaseService`, `SyncService` |
-| `services/` | Persistence, connectivity, network transport | Nothing above them |
-
-No widget ever imports `sqflite`, `connectivity_plus`, or the API client.
-That means the storage engine or the network transport can be swapped out
-(e.g. mock API → real `dio` client) without touching a single screen.
-
-## 2. How the offline-first flow works
-
-1. **Submit is pressed.** `TriageFormScreen` calls
-   `TriageProvider.submitTriageForm(...)`. Validation runs synchronously —
-   name/condition non-empty, priority selected.
-2. **Local write happens unconditionally.** The provider builds a
-   `TriageRecord` with a client-generated UUID (so the record has a
-   permanent identity before it has ever touched the network) and calls
-   `SyncService.queueNewRecord()`, which writes it straight to SQLite via
-   `DatabaseService`. This call **never** waits on or fails because of the
-   network — that's what makes the app offline-first rather than merely
-   offline-tolerant. The paramedic gets an immediate "saved" confirmation
-   regardless of connectivity.
-3. **An opportunistic sync attempt fires immediately** (fire-and-forget,
-   non-blocking) in case the device happens to be online — no artificial
-   delay for the common case.
-4. **If offline, the record just sits in SQLite** with `sync_state =
-   pendingSync`. The UI's sync banner reflects this ("N records saved
-   offline — will sync automatically"); there is no error screen.
-5. **`SyncService` subscribes to `connectivity_plus`'s connectivity
-   stream.** The instant it reports a restored connection, `SyncService`
-   drains every unsynced record from SQLite, oldest first, and POSTs each
-   one via the (mock) API.
-6. **Failures during a sync batch don't lose data.** A failed record is
-   marked `sync_state = failed` with an incremented attempt counter and a
-   short backoff, then simply stays in the queue to be retried on the next
-   trigger (next connectivity event, next app resume, or a manual retry tap
-   on the sync banner). A record is only ever marked `synced` after a
-   confirmed success response.
-7. **App lifecycle is handled explicitly.** A `WidgetsBindingObserver` in
-   `main.dart` calls `SyncService.onAppResumed()` whenever the app returns
-   to the foreground, covering the case where a connectivity-change event
-   was missed while backgrounded.
-8. **Idempotency.** Because each record's ID is generated client-side, a
-   retried upload (e.g. after a success response was lost in transit but
-   the server actually received it) can never create a duplicate — the
-   mock API treats a repeated ID as a no-op success, and a real backend
-   would be expected to do the same (`INSERT ... ON CONFLICT (id) DO
-   NOTHING`, or equivalent).
-
-### Why SQLite over Hive/other options
-
-SQLite (via `sqflite`) was chosen because the data is inherently relational
-and query-shaped ("give me all unsynced records, oldest first") rather than
-a simple key-value bag, and because it's battle-tested for exactly this
-kind of durable offline queue on both iOS and Android.
-
-### State management
-
-`provider` (`ChangeNotifier`) was used for `TriageProvider`. It's
-intentionally lightweight for a single-screen assessment, but the
-architecture is agnostic to the choice — swapping `TriageProvider` for a
-Riverpod `Notifier` or a BLoC would only touch that one file, since the
-service layer has no dependency on any state-management package.
-
-## 3. Simulated backend
-
-No live server is required. `MockTriageApiService`
-(`lib/services/mock_api_service.dart`) simulates `POST /api/v1/triage`
-with:
-
-- A configurable **artificial delay** (default 2 seconds).
-- A configurable **random failure rate** (default 30%), to exercise the
-  retry path even while nominally "online".
-- A `forceFailure` override, used to deterministically simulate Airplane
-  Mode on/off for the demo video.
-- Idempotency tracking, so a retried call for an already-received record
-  ID is a safe no-op instead of a duplicate.
-
-`SyncService` depends only on the `TriageApi` interface, not on the mock
-implementation directly, so pointing the app at a real backend later is a
-one-file change in `main.dart`.
-
-## 4. UI notes
+## 7. UI/UX notes
 
 - Single scrollable form: patient name, condition description, a 5-level
   priority chip selector, and a Pending / In-Transit segmented control.
 - Priority 1 and 2 use high-visibility hazard colours (deep red / deep
-  orange); 3 is amber; 4–5 are a calm green, so the most critical cases are
-  unmistakable at a glance under field conditions.
+  orange), chosen for maximum contrast against the app's dark field-ready
+  background; 3 is amber; 4-5 are a calm green - so the most critical cases
+  are unmistakable at a glance under stress, without needing to read text.
 - A persistent sync-status banner at the top of the screen shows the
-  current queue state (`N records queued`, `Syncing…`, `All records
-  synced`, `Offline — saved locally`) and is tappable to force a manual
-  retry.
+  current queue state (`N records queued`, `Syncing...`, `All records
+  synced`, `Offline - saved locally`) and is tappable to force a manual
+  retry, so the paramedic always has visibility into whether data has
+  actually left the device - without that visibility ever blocking them
+  from continuing to work.
 
-## 5. Setup instructions
+## 8. Testing strategy
+
+Unit tests live in `test/` and run against an in-memory SQLite database via
+`sqflite_common_ffi`, so they require no emulator or physical device:
+
+- **`mock_api_service_test.dart`** - artificial delay behaviour, forced
+  success/failure, idempotent retries for an already-received ID.
+- **`database_service_test.dart`** - insert/query/update round-trips
+  against the schema, including the "unsynced records, oldest first" query
+  the sync engine depends on.
+- **`sync_service_test.dart`** - the core resilience guarantees: records
+  are saved locally while offline, no network calls are attempted while
+  offline, the queue drains automatically the instant connectivity is
+  restored, and failed records remain queued for retry rather than being
+  dropped.
+- **`triage_provider_test.dart`** - form validation rules and confirmation
+  that submission never throws or fails due to connectivity.
 
 ```bash
-# 1. Install Flutter (3.22+) if you haven't already: https://docs.flutter.dev/get-started/install
+flutter test
+```
+
+## 9. Setup instructions
+
+```bash
+# 1. Install Flutter (3.22+) if you haven't already:
+#    https://docs.flutter.dev/get-started/install
 
 # 2. Fetch dependencies
 flutter pub get
@@ -139,44 +328,30 @@ flutter run
 flutter test
 ```
 
-### Demonstrating the offline flow
+## 10. Demonstrating the offline flow
 
 1. Launch the app.
 2. Turn on Airplane Mode.
-3. Submit a triage record — note the immediate "saved" confirmation and
+3. Submit a triage record - note the immediate "saved" confirmation and
    the sync banner showing a queued record.
-4. Turn off Airplane Mode — the banner should transition to "Syncing…" and
+4. Turn off Airplane Mode - the banner should transition to "Syncing..." and
    then "All records synced" within a couple of seconds, with no
    interaction required.
 
-## 6. Testing
+## 11. Known limitations & next steps
 
-Unit tests live in `test/` and run against an in-memory SQLite database via
-`sqflite_common_ffi`, so they require no emulator or device:
-
-- `mock_api_service_test.dart` — delay behaviour, forced success/failure,
-  idempotent retries.
-- `database_service_test.dart` — insert/query/update round-trips against
-  the schema, including the "unsynced records" query the sync engine
-  relies on.
-- `sync_service_test.dart` — the core resilience guarantees: records are
-  saved locally while offline, no network calls are attempted while
-  offline, the queue drains automatically the instant connectivity is
-  restored, and failed records remain queued for retry rather than being
-  dropped.
-- `triage_provider_test.dart` — form validation rules and confirmation
-  that submission never throws or fails due to connectivity.
-
-```bash
-flutter test
-```
-
-## 7. Known limitations / next steps
-
-- No authentication layer — out of scope for this assessment.
+- No authentication layer - out of scope for this assessment.
 - Retry backoff is a simple linear delay capped at 5 attempts' worth of
-  spacing; a production system would likely use exponential backoff with
-  jitter and a dead-letter state for records that fail indefinitely.
+  spacing (section 5.6); a production system would likely use exponential
+  backoff with jitter and a dead-letter state for records that fail
+  indefinitely.
 - The mock API is in-memory only, so "received" records reset on app
   restart. A real backend integration would replace `MockTriageApiService`
-  with an HTTP client behind the same `TriageApi` interface.
+  with an HTTP client behind the same `TriageApi` interface - no other file
+  would need to change.
+- No low-frequency backstop sync timer (section 5.5) - relies entirely on
+  connectivity events and app-resume hooks, which cover the vast majority
+  of cases but not a theoretical missed-event edge case.
+- State management is intentionally lightweight (Provider, section 5.1);
+  a multi-screen version of this app (dispatch queue, patient history,
+  handoff workflow) would likely justify migrating to Riverpod or BLoC.
